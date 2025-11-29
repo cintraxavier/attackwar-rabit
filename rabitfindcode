@@ -1,0 +1,223 @@
+"""
+ajuste_indice_fotos.py
+
+Versão refatorada e melhorada do script de ajuste/regularização de um índice de fotos
+com base em dados simulados de infrassom e (opcionalmente) resultados do Nmap.
+
+Funcionalidades principais:
+- Simulação dos dados (infrassom, nmap, índice de fotos).
+- Integração opcional com Nmap (via subprocess) se o usuário quiser executar um scan real.
+- Ajuste do índice por picos de infrassom.
+- Regularização do índice com base em IPs com portas abertas detectadas pelo Nmap.
+- CLI simples com argparse e opção para salvar CSV de saída.
+- Logging e tipagem.
+
+Observação de segurança: executar Nmap requer permissões e responsabilidade.
+Use a opção de scan real apenas em redes que você tem permissão para testar.
+"""
+from __future__ import annotations
+
+import argparse
+import logging
+import subprocess
+import shlex
+from typing import List, Optional
+
+import numpy as np
+import pandas as pd
+
+# Configuração do logging
+logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
+logger = logging.getLogger(__name__)
+
+
+# ----------------------
+# Simulação / Leitura
+# ----------------------
+def simular_nmap_data() -> pd.DataFrame:
+    """Simula resultados de um scan Nmap (Portas e IPs)."""
+    data = {
+        "IP": ["192.168.1.1", "192.168.1.5", "192.168.1.10"],
+        "Porta_Alvo": [22, 80, 443],
+        "Estado": ["fechada", "aberta", "filtrada"],
+        "Servico": ["ssh", "http", "https"],
+    }
+    return pd.DataFrame(data)
+
+
+def simular_dados_infrassom() -> pd.DataFrame:
+    """Simula dados de infrassom (dB, Frequência) e a codificação binária."""
+    data = {
+        "Tempo_s": [0, 30, 60, 90, 120],
+        "Nivel_dBSPL": [-10, 22, 61, 5, 12],
+        "Frequencia_Hz": [15.6, 25.8, 28.5, 18.0, 20.1],
+        "Codificacao_Bit": [0, 1, 1, 0, 1],  # 0: Pico Baixo, 1: Pico Alto
+    }
+    return pd.DataFrame(data)
+
+
+def simular_indice_fotos() -> pd.DataFrame:
+    """Cria um índice simulado com metadados para as fotos (indexação)."""
+    data = {
+        "ID_Foto": [1000051418, 1000051642, 1000051470, 900000001],
+        "Nome_Arquivo": ["1000051418.jpg", "1000051642.jpg", "1000051470.jpg", "foto_extra.jpg"],
+        "Localizacao_m": [1.2, 5.5, 3.1, 7.8],
+        "Hora_Captura": ["09:39:00", "04:01:00", "12:08:00", "08:00:00"],
+    }
+    df = pd.DataFrame(data)
+    df["Indice_Ajustado"] = np.nan
+    return df
+
+
+# ----------------------
+# Integração opcional com Nmap
+# ----------------------
+def executar_nmap_scan(hosts: str = "192.168.1.0/24", ports: str = "22,80,443", timeout: int = 60) -> Optional[pd.DataFrame]:
+    """
+    Executa um scan simples do Nmap em 'hosts' para as 'ports' e tenta retornar um DataFrame com colunas:
+    IP, Porta_Alvo, Estado, Servico
+
+    Usa saída greppable (-oG -) para facilitar parsing. Retorna None em caso de erro/ausência do Nmap.
+    """
+    try:
+        cmd = f"nmap -p {shlex.quote(ports)} -oG - {shlex.quote(hosts)}"
+        logger.info("Executando Nmap: %s", cmd)
+        proc = subprocess.run(shlex.split(cmd), capture_output=True, text=True, timeout=timeout)
+        out = proc.stdout
+        if proc.returncode != 0:
+            logger.warning("Nmap terminou com código %s. stderr: %s", proc.returncode, proc.stderr.strip())
+        # Parse simples da saída - categoria minimalista. Para uso robusto, use python-nmap (nmap.PortScanner).
+        rows = []
+        for line in out.splitlines():
+            # Linha com hosts ativos: Host: 192.168.1.5 ()    Ports: 80/open/tcp//http///
+            if line.startswith("Host:"):
+                try:
+                    parts = line.split("Ports:")
+                    host_part = parts[0]
+                    ports_part = parts[1]
+                    ip = host_part.split()[1]
+                    for port_entry in ports_part.split(","):
+                        port_tokens = port_entry.strip().split("/")
+                        if len(port_tokens) >= 3:
+                            porta = int(port_tokens[0])
+                            estado = port_tokens[1]
+                            servico = port_tokens[4] if len(port_tokens) > 4 else ""
+                            rows.append({"IP": ip, "Porta_Alvo": porta, "Estado": estado, "Servico": servico})
+                except Exception:
+                    # Ignore parse errors; não falhar toda a função
+                    continue
+        if rows:
+            return pd.DataFrame(rows)
+        logger.info("Nenhuma linha parseada do Nmap - retornando None (usar simulação).")
+        return None
+    except FileNotFoundError:
+        logger.warning("Nmap não encontrado no PATH. Retornando None para usar simulação.")
+        return None
+    except subprocess.TimeoutExpired:
+        logger.warning("Execução do Nmap excedeu timeout de %s segundos.", timeout)
+        return None
+    except Exception as exc:
+        logger.exception("Erro ao executar Nmap: %s", exc)
+        return None
+
+
+# ----------------------
+# Lógica de Ajuste / Regularização
+# ----------------------
+def ajustar_e_regular_indice(
+    df_fotos: pd.DataFrame,
+    df_infrassom: pd.DataFrame,
+    df_nmap: Optional[pd.DataFrame],
+    fator_infrassom_alto: float = 1.5,
+    fator_regularizacao_nmap: float = 0.8,
+    localizacao_threshold: float = 5.0,
+) -> pd.DataFrame:
+    """
+    Ajusta e regulariza o índice de fotos.
+
+    - Aumenta Indice_Ajustado para fotos associadas a picos de infrassom (Codificacao_Bit == 1).
+    - Se df_nmap for fornecido e detectar portas abertas, aplica fator de regularização a fotos
+      cujo Localizacao_m exceda 'localizacao_threshold' (regra simulada).
+    """
+
+    df = df_fotos.copy()
+    # Inicializa
+    df["Indice_Ajustado"] = df["Localizacao_m"].astype(float)
+    df["Notas"] = ""
+
+    # Picos altos: onde Codificacao_Bit == 1
+    picos_altos = df_infrassom[df_infrassom["Codificacao_Bit"] == 1]
+    if not picos_altos.empty:
+        # Estratégia de mapeamento: neste exemplo simples, consideramos determinadas fotos conhecidas
+        # como tiradas durante picos. Em produção, mapear por timestamp ou outra lógica seria ideal.
+        fotos_em_pico = {"1000051642", "1000051470"}  # exemplo herdado do código original
+        for idx, row in df.iterrows():
+            id_str = str(row["ID_Foto"])
+            if id_str in fotos_em_pico:
+                df.at[idx, "Indice_Ajustado"] = row["Indice_Ajustado"] * fator_infrassom_alto
+                df.at[idx, "Notas"] = "Ajuste por Pico Infrassom (Bit 1)"
+            else:
+                df.at[idx, "Notas"] = "Ajuste Base (Bit 0 ou N/A)"
+    else:
+        logger.info("Nenhum pico de infrassom detectado (Codificacao_Bit == 1).")
+
+    # Regularização via Nmap (se fornecido)
+    if df_nmap is not None and not df_nmap.empty:
+        ips_abertos = df_nmap[df_nmap["Estado"].str.lower() == "aberta"]["IP"].tolist()
+        if ips_abertos:
+            logger.info("IPs com portas abertas detectados: %s", ips_abertos)
+            mask = df["Localizacao_m"].astype(float) > float(localizacao_threshold)
+            df.loc[mask, "Indice_Ajustado"] = df.loc[mask, "Indice_Ajustado"] * fator_regularizacao_nmap
+            # Concatena nota
+            df.loc[mask, "Notas"] = df.loc[mask, "Notas"].str.cat(" + Regularizado por Nmap (IP Aberto)", sep="")
+        else:
+            logger.info("Nenhum IP com portas abertas no DataFrame Nmap.")
+    else:
+        logger.info("Dados Nmap não fornecidos ou vazios - pulando regularização por Nmap.")
+
+    return df
+
+
+# ----------------------
+# CLI / Main
+# ----------------------
+def main():
+    parser = argparse.ArgumentParser(description="Ajusta e regulariza um índice de fotos usando infrassom e Nmap")
+    parser.add_argument("--use-nmap", action="store_true", help="Tenta executar um scan Nmap real (se disponível)")
+    parser.add_argument("--hosts", type=str, default="192.168.1.0/24", help="Range de hosts para o Nmap")
+    parser.add_argument("--ports", type=str, default="22,80,443", help="Portas para o Nmap")
+    parser.add_argument("--output-csv", type=str, default="", help="Caminho para salvar o CSV do índice ajustado")
+    args = parser.parse_args()
+
+    # Carrega/simula dados
+    df_infrassom = simular_dados_infrassom()
+    df_fotos = simular_indice_fotos()
+
+    df_nmap = None
+    if args.use_nmap:
+        df_nmap = executar_nmap_scan(hosts=args.hosts, ports=args.ports)
+        if df_nmap is None:
+            logger.info("Usando dados Nmap simulados devido a falha/ausência do Nmap real.")
+            df_nmap = simular_nmap_data()
+    else:
+        logger.info("Usando dados Nmap simulados (--use-nmap não informado).")
+        df_nmap = simular_nmap_data()
+
+    logger.info("Iniciando ajuste e regularização...")
+    df_result = ajustar_e_regular_indice(df_fotos, df_infrassom, df_nmap)
+
+    # Exibir resultado
+    cols_to_show = ["ID_Foto", "Localizacao_m", "Indice_Ajustado", "Notas"]
+    print("\n[DF Índice de Fotos AJUSTADO e REGULADO:]")
+    print(df_result[cols_to_show].to_string(index=False))
+
+    if args.output_csv:
+        try:
+            df_result.to_csv(args.output_csv, index=False)
+            logger.info("Arquivo salvo em: %s", args.output_csv)
+        except Exception as exc:
+            logger.error("Falha ao salvar CSV: %s", exc)
+
+
+if __name__ == "__main__":
+    main()
